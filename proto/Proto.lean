@@ -1,0 +1,13 @@
+import Proto.Dhcp
+import Proto.Dns
+import Proto.Ntp
+import Proto.Tftp
+import Proto.Syslog
+import Proto.Mqtt
+import Proto.Nft
+import Proto.WireGuard
+import Proto.Wifi
+import Proto.Can
+import Proto.Bluetooth
+import Proto.Bgp
+import Proto.Ospf

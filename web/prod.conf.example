@@ -1,0 +1,10 @@
+# leanux web 生產設定（key=value，# 註解）
+host=127.0.0.1
+port=8080
+workers=1
+# 每分鐘每 IP 請求上限（0 = 不限流）；rate_burst = 突發上限（0 = 同 rate）
+rate=600
+rate_burst=60
+metrics_path=/metrics
+access_log=true
+shutdown_timeout_ms=5000

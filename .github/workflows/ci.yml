@@ -1,0 +1,175 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install system dependencies
+        # libssl-dev: srv TLS / data PG TLS shim 連結 -lssl -lcrypto
+        # libsqlite3-dev: data SQLite shim 連結 -lsqlite3
+        # zlib1g-dev: web gzip shim 連結 -lz
+        # libfuse3-dev + fuse3: kern FUSE shim 連結 libfuse3.so、fusermount3 卸載
+        # strace: kern/tests/run.sh 對照系統 strace 輸出
+        # 其餘 shim 只用 libc / linux headers（build-essential 提供）
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y build-essential libssl-dev libsqlite3-dev \
+            zlib1g-dev libfuse3-dev fuse3 curl python3 iproute2 strace
+
+      - name: Install elan / Lean 4.36.0
+        run: |
+          curl -sSf https://raw.githubusercontent.com/leanprover/elan/master/elan-init.sh | sh -s -- -y --default-toolchain none
+          echo "$HOME/.elan/bin" >> "$GITHUB_PATH"
+          "$HOME/.elan/bin/elan" toolchain install leanprover/lean4:v4.36.0
+
+      - name: lake build
+        run: lake build
+
+      - name: Build executables
+        run: lake build leanux lean-sh
+
+      - name: Layer checks
+        run: |
+          set -e
+          for s in \
+            sys/tests/run.sh \
+            fs/tests/run.sh \
+            net/tests/run.sh \
+            tools/tests/run.sh \
+            tty/tests/run.sh \
+            web/tests/run.sh \
+            ipc/tests/run.sh \
+            app/tests/run-sh.sh \
+            app/tests/run-top.sh \
+            app/tests/run-bpf.sh \
+            srv/tests/run.sh \
+            srv/tests/run-proxycache.sh \
+            srv/tests/run-tls.sh \
+            srv/tests/run-h2.sh \
+            svc/tests/run-dbus.sh \
+            svc/tests/run-alert.sh \
+            web/tests/prod_run.sh \
+            kern/tests/run.sh \
+            mon/tests/run.sh
+          do
+            echo "=== $s ==="
+            sh "$s"
+          done
+
+      # io_uring 需無 seccomp 限制的環境；GitHub runner 可能擋 io_uring_setup，
+      # 失敗不擋 CI，實機驗證步驟見 doc/release.md
+      - name: io_uring check (best effort)
+        continue-on-error: true
+        run: sh srv/tests/run-uring.sh
+
+      # v2.0 實機驗證（best effort，失敗不擋 CI，結果看 log 誠實標示）：
+      # 以下介面在開發 VM 被 seccomp/權限擋下，GitHub runner 為真 Linux，
+      # 首跑即驗證 io_uring server / eBPF 載入 / FUSE 掛載 / perf_event。
+
+      # UringServer：狀態機模擬 + 實機冒煙（curl /hello /echo 404）；
+      # io_uring 不可用時 script 自行 SKIP 並 exit 0
+      - name: io_uring server check (best effort)
+        continue-on-error: true
+        run: sh srv/tests/run-uring-server.sh
+
+      # eBPF 載入：先以一般使用者跑（EPERM 誠實回報視為 PASS），
+      # 再 sudo 跑已編好的 bpfloadcheck 走完整 map/prog load 往返
+      - name: eBPF load check (best effort)
+        continue-on-error: true
+        run: |
+          sh kern/tests/run-bpf.sh
+          echo "--- sudo bpfloadcheck（CAP_BPF 完整載入） ---"
+          sudo ./kern/build/bpfloadcheck
+
+      # FUSE 掛載：run-fuse.sh 最後前景掛載（-f）會阻塞，故背景執行、
+      # 輪詢掛載點出現 hello.txt 後讀檔驗證，再 fusermount3 卸載。
+      # /dev/fuse 權限不足時先 sudo chmod 666。
+      - name: FUSE mount check (best effort)
+        continue-on-error: true
+        run: |
+          ls -l /dev/fuse || true
+          sudo chmod 666 /dev/fuse || true
+          mkdir -p /tmp/leanux-fuse-mnt
+          sh kern/tests/run-fuse.sh > /tmp/fuse-check.log 2>&1 &
+          FUSE_PID=$!
+          mounted=0
+          for i in $(seq 1 90); do
+            if [ -f /tmp/leanux-fuse-mnt/hello.txt ]; then mounted=1; break; fi
+            kill -0 $FUSE_PID 2>/dev/null || break
+            sleep 2
+          done
+          cat /tmp/fuse-check.log
+          if [ $mounted -eq 1 ]; then
+            echo "--- FUSE 掛載成功，讀檔驗證 ---"
+            ls -la /tmp/leanux-fuse-mnt
+            cat /tmp/leanux-fuse-mnt/hello.txt
+            head -n 3 /tmp/leanux-fuse-mnt/uptime /tmp/leanux-fuse-mnt/meminfo
+            fusermount3 -u /tmp/leanux-fuse-mnt || sudo umount /tmp/leanux-fuse-mnt
+          else
+            echo "FUSE 掛載未成功（見上方 log）"
+          fi
+          wait $FUSE_PID
+          [ $mounted -eq 1 ]
+
+      # perf_event 探測：放寬 paranoid 後跑 PerfCheck（cycles/cache-miss 計數）
+      - name: perf_event probe (best effort)
+        continue-on-error: true
+        run: |
+          sudo sysctl -w kernel.perf_event_paranoid=1 || true
+          sh kern/tests/run-perf.sh
+
+      # 容器 runtime：需 unprivileged user namespace，Ubuntu 24.04 預設
+      # AppArmor 限制，先放寬再跑；仍失敗不擋 CI
+      - name: container runtime check (best effort)
+        continue-on-error: true
+        run: |
+          sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0 || true
+          sh ipc/tests/run-runtime.sh
+
+      # perf 含多 worker / splice 與 benchmark，耗時且受 runner 負載影響
+      - name: perf check (best effort)
+        continue-on-error: true
+        run: sh srv/tests/run-perf.sh
+
+      - name: Upload executables
+        uses: actions/upload-artifact@v4
+        with:
+          name: leanux-linux-x86_64
+          path: |
+            .lake/build/bin/leanux
+            .lake/build/bin/lean-sh
+          if-no-files-found: error
+
+  # 效能回歸基準：僅手動觸發（workflow_dispatch），不擋 PR；
+  # runner 負載變異大，數字只作趨勢參考，門檻說明見 doc/benchmarks.md
+  bench:
+    if: github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install system dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y build-essential libssl-dev curl python3 \
+            wrk nghttp2-client openssl zlib1g-dev
+      - name: Install elan / Lean 4.36.0
+        run: |
+          curl -sSf https://raw.githubusercontent.com/leanprover/elan/master/elan-init.sh | sh -s -- -y --default-toolchain none
+          echo "$HOME/.elan/bin" >> "$GITHUB_PATH"
+          "$HOME/.elan/bin/elan" toolchain install leanprover/lean4:v4.36.0
+      - name: Run benchmark
+        run: sh packaging/bench.sh doc/benchmarks/ci.md
+      - name: Upload benchmark result
+        uses: actions/upload-artifact@v4
+        with:
+          name: leanux-benchmark
+          path: doc/benchmarks/ci.md
+          if-no-files-found: error

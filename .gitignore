@@ -1,2 +1,17 @@
-# cache and other artifacts produced by Lean's Lake build tool
 .lake/
+sys/build/
+*.olean
+net/build/
+fs/build/
+srv/build/
+tty/build/
+app/build/
+svc/build/
+ipc/build/
+packaging/dist/
+doc/site/
+web/build/
+data/build/
+kern/build/
+proto/build/
+mon/build/
