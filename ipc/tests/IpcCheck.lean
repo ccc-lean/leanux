@@ -109,42 +109,56 @@ def main : IO UInt32 := do
   let res ← Container.run { hostname := "leanux-box" }
     ["/bin/sh", "-c", "hostname; id -u; echo pid=$$; ip -o link 2>/dev/null | wc -l"]
   IO.println s!"  container exit={res.exitCode} output:\n{res.output}"
-  add (← check "容器 hostname 生效" ((res.output.splitOn "leanux-box").length > 1))
-  add (← check "容器 uid=0 (userns 映射)"
-    ((res.output.splitOn "\n").any (· == "0")))
-  add (← check "容器 pid=1 (pid ns)"
-    ((res.output.splitOn "\n").any (· == "pid=1")))
-  add (← check "容器 exit 0" (res.exitCode == 0))
+  -- unprivileged userns 被擋（Ubuntu 24.04 AppArmor
+  -- kernel.apparmor_restrict_unprivileged_userns=1，CI runner 預設）時
+  -- unshare 回 EPERM、setup 失敗 exit 126：誠實 SKIP 容器相關檢查
+  -- （seccomp 純函數檢查仍跑），不假裝通過也不誤報失敗。
+  let contains := fun (hay needle : String) => (hay.splitOn needle).length > 1
+  let containerOk := !(res.exitCode == 126 && contains res.output "[leanux-container]" &&
+    (contains res.output "unshare" || contains res.output "Operation not permitted" ||
+     contains res.output "errno=1"))
+  if containerOk then
+    add (← check "容器 hostname 生效" (contains res.output "leanux-box"))
+    add (← check "容器 uid=0 (userns 映射)"
+      ((res.output.splitOn "\n").any (· == "0")))
+    add (← check "容器 pid=1 (pid ns)"
+      ((res.output.splitOn "\n").any (· == "pid=1")))
+    add (← check "容器 exit 0" (res.exitCode == 0))
+  else
+    IO.println "SKIP 容器 namespace 檢查：unshare EPERM（userns 受限，見上方 output）"
 
   -- 9. chroot 唯讀範例：建最小 rootfs（複製 /bin/sh + 相依？用靜態 busybox
   --    不保證存在；改以 chroot 後 ls / 驗證 root 切換，sh 用 host 路徑複製
   --    動態連結版 + loader/libs 太繁——改測 pivot/chroot 失敗誠實回報與
   --    成功路徑二選一：先探測 busybox）
-  let busybox ← IO.Process.output { cmd := "sh", args := #["-c", "command -v busybox || true"] }
-  if !(Proc.trimWs busybox.stdout).isEmpty then
-    let rootfs := "/tmp/leanux-rootfs"
-    let _ ← IO.Process.output { cmd := "sh", args := #["-c",
-      s!"rm -rf {rootfs} && mkdir -p {rootfs}/bin && cp {Proc.trimWs busybox.stdout} {rootfs}/bin/busybox && for a in sh cat ls hostname; do ln -s busybox {rootfs}/bin/$a; done && echo marker > {rootfs}/marker.txt"] }
-    let res2 ← Container.run
-      { hostname := "chroot-box", rootfs := rootfs, rootMode := .chroot }
-      ["/bin/sh", "-c", "hostname; cat /marker.txt; ls /"]
-    IO.println s!"  chroot exit={res2.exitCode} output:\n{res2.output}"
-    add (← check "chroot rootfs 生效"
-      (res2.exitCode == 0 && (res2.output.splitOn "marker").length > 1))
-    let res3 ← Container.run
-      { hostname := "pivot-box", rootfs := rootfs, rootMode := .pivotRoot }
-      ["/bin/sh", "-c", "hostname; cat /marker.txt"]
-    IO.println s!"  pivot_root exit={res3.exitCode} output:\n{res3.output}"
-    add (← check "pivot_root 生效"
-      (res3.exitCode == 0 && (res3.output.splitOn "marker").length > 1))
+  if !containerOk then
+    IO.println "SKIP chroot/pivot_root 檢查：userns 受限"
   else
-    IO.println "  (無 busybox，chroot/pivot_root 範例跳過——誠實標示)"
-    -- 至少驗證 rootfs 不存在時誠實失敗（126 + 說明）
-    let res2 ← Container.run
-      { rootfs := "/nonexistent-rootfs", rootMode := .chroot }
-      ["/bin/sh", "-c", "echo hi"]
-    IO.println s!"  chroot 失敗路徑 exit={res2.exitCode} output: {res2.output}"
-    add (← check "chroot 失敗誠實回報 126" (res2.exitCode == 126))
+    let busybox ← IO.Process.output { cmd := "sh", args := #["-c", "command -v busybox || true"] }
+    if !(Proc.trimWs busybox.stdout).isEmpty then
+      let rootfs := "/tmp/leanux-rootfs"
+      let _ ← IO.Process.output { cmd := "sh", args := #["-c",
+        s!"rm -rf {rootfs} && mkdir -p {rootfs}/bin && cp {Proc.trimWs busybox.stdout} {rootfs}/bin/busybox && for a in sh cat ls hostname; do ln -s busybox {rootfs}/bin/$a; done && echo marker > {rootfs}/marker.txt"] }
+      let res2 ← Container.run
+        { hostname := "chroot-box", rootfs := rootfs, rootMode := .chroot }
+        ["/bin/sh", "-c", "hostname; cat /marker.txt; ls /"]
+      IO.println s!"  chroot exit={res2.exitCode} output:\n{res2.output}"
+      add (← check "chroot rootfs 生效"
+        (res2.exitCode == 0 && (res2.output.splitOn "marker").length > 1))
+      let res3 ← Container.run
+        { hostname := "pivot-box", rootfs := rootfs, rootMode := .pivotRoot }
+        ["/bin/sh", "-c", "hostname; cat /marker.txt"]
+      IO.println s!"  pivot_root exit={res3.exitCode} output:\n{res3.output}"
+      add (← check "pivot_root 生效"
+        (res3.exitCode == 0 && (res3.output.splitOn "marker").length > 1))
+    else
+      IO.println "  (無 busybox，chroot/pivot_root 範例跳過——誠實標示)"
+      -- 至少驗證 rootfs 不存在時誠實失敗（126 + 說明）
+      let res2 ← Container.run
+        { rootfs := "/nonexistent-rootfs", rootMode := .chroot }
+        ["/bin/sh", "-c", "echo hi"]
+      IO.println s!"  chroot 失敗路徑 exit={res2.exitCode} output: {res2.output}"
+      add (← check "chroot 失敗誠實回報 126" (res2.exitCode == 126))
 
   -- 10. cgroup v2 限制寫入實測（無委派時預期失敗，只驗誠實回報）
   let cgName := "leanux_ipc_check"
@@ -180,27 +194,30 @@ def main : IO UInt32 := do
     "print('mount_rc',r,'errno',ctypes.get_errno());" ++
     "r2=libc.syscall(250,0,0,0,0,0);print('keyctl_rc',r2,'errno',ctypes.get_errno());" ++
     "r3=libc.syscall(101,0,0,0,0);print('ptrace_rc',r3,'errno',ctypes.get_errno())"
-  let resSec ← Container.run { hostname := "seccomp-box" }
-    ["python3", "-c", pyMount]
-  IO.println s!"  seccomp container exit={resSec.exitCode} output:\n{resSec.output}"
-  add (← check "容器內 mount 被 seccomp 擋（EPERM=1）"
-    ((resSec.output.splitOn "mount_rc -1 errno 1").length > 1))
-  add (← check "容器內 keyctl/ptrace 被擋（EPERM=1）"
-    ((resSec.output.splitOn "keyctl_rc -1 errno 1").length > 1 &&
-     (resSec.output.splitOn "ptrace_rc -1 errno 1").length > 1))
-  let resNoSec ← Container.run { hostname := "nosec-box", seccomp := none }
-    ["python3", "-c", pyMount]
-  IO.println s!"  no-seccomp container exit={resNoSec.exitCode} output:\n{resNoSec.output}"
-  add (← check "seccomp=none 時 mount tmpfs 成功（對照）"
-    ((resNoSec.output.splitOn "mount_rc 0").length > 1))
-  let resKill ← Container.run
-    { hostname := "kill-box",
-      seccomp := some { Seccomp.dockerDefault with
-        defaultAction := .kill } }
-    ["python3", "-c", pyMount]
-  IO.println s!"  seccomp kill-mode exit={resKill.exitCode} output:\n{resKill.output}"
-  add (← check "seccomp kill 模式 SIGSYS（128+31）"
-    (resKill.exitCode == 159))
+  if !containerOk then
+    IO.println "SKIP seccomp 容器內檢查（mount/keyctl/ptrace/kill）：userns 受限；純函數檢查已跑"
+  else
+    let resSec ← Container.run { hostname := "seccomp-box" }
+      ["python3", "-c", pyMount]
+    IO.println s!"  seccomp container exit={resSec.exitCode} output:\n{resSec.output}"
+    add (← check "容器內 mount 被 seccomp 擋（EPERM=1）"
+      ((resSec.output.splitOn "mount_rc -1 errno 1").length > 1))
+    add (← check "容器內 keyctl/ptrace 被擋（EPERM=1）"
+      ((resSec.output.splitOn "keyctl_rc -1 errno 1").length > 1 &&
+       (resSec.output.splitOn "ptrace_rc -1 errno 1").length > 1))
+    let resNoSec ← Container.run { hostname := "nosec-box", seccomp := none }
+      ["python3", "-c", pyMount]
+    IO.println s!"  no-seccomp container exit={resNoSec.exitCode} output:\n{resNoSec.output}"
+    add (← check "seccomp=none 時 mount tmpfs 成功（對照）"
+      ((resNoSec.output.splitOn "mount_rc 0").length > 1))
+    let resKill ← Container.run
+      { hostname := "kill-box",
+        seccomp := some { Seccomp.dockerDefault with
+          defaultAction := .kill } }
+      ["python3", "-c", pyMount]
+    IO.println s!"  seccomp kill-mode exit={resKill.exitCode} output:\n{resKill.output}"
+    add (← check "seccomp kill 模式 SIGSYS（128+31）"
+      (resKill.exitCode == 159))
   let badProf ← try
       let _ ← Container.run
         { seccomp := some { Seccomp.dockerDefault with

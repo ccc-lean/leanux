@@ -67,6 +67,16 @@ jobs:
         if: always()
         run: sh web/tests/run.sh
 
+      # Ubuntu 24.04 runner 預設 AppArmor 限制 unprivileged userns，
+      # 容器 unshare 會 EPERM（CI run#2 ipc 失敗）；先放寬，
+      # IpcCheck 本身亦有 EPERM 誠實 SKIP 兜底。
+      - name: relax userns restriction
+        if: always()
+        run: |
+          sysctl kernel.apparmor_restrict_unprivileged_userns || true
+          sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0 || true
+          sysctl kernel.apparmor_restrict_unprivileged_userns || true
+
       - name: check ipc/tests/run.sh
         if: always()
         run: sh ipc/tests/run.sh
@@ -125,7 +135,14 @@ jobs:
       - name: io_uring check (best effort)
         if: always()
         continue-on-error: true
-        run: sh srv/tests/run-uring.sh
+        run: |
+          set +e
+          sh srv/tests/run-uring.sh > /tmp/be.log 2>&1; rc=$?
+          cat /tmp/be.log
+          if [ $rc -ne 0 ]; then echo "FAILED: io_uring (rc=$rc)";
+          elif grep -Eq 'SKIP|EPERM|不可用|not permitted' /tmp/be.log; then echo "SKIP: io_uring（環境受限，未實機驗證）";
+          else echo "REAL-VERIFIED: io_uring"; fi
+          exit $rc
 
       # v2.0 實機驗證（best effort，失敗不擋 CI，結果看 log 誠實標示）：
       # 以下介面在開發 VM 被 seccomp/權限擋下，GitHub runner 為真 Linux，
@@ -136,7 +153,14 @@ jobs:
       - name: io_uring server check (best effort)
         if: always()
         continue-on-error: true
-        run: sh srv/tests/run-uring-server.sh
+        run: |
+          set +e
+          sh srv/tests/run-uring-server.sh > /tmp/be.log 2>&1; rc=$?
+          cat /tmp/be.log
+          if [ $rc -ne 0 ]; then echo "FAILED: io_uring server (rc=$rc)";
+          elif grep -Eq 'SKIP|EPERM|不可用' /tmp/be.log; then echo "SKIP: io_uring server（環境受限，未實機驗證）";
+          else echo "REAL-VERIFIED: io_uring server"; fi
+          exit $rc
 
       # eBPF 載入：先以一般使用者跑（EPERM 誠實回報視為 PASS），
       # 再 sudo 跑已編好的 bpfloadcheck 走完整 map/prog load 往返
@@ -144,9 +168,16 @@ jobs:
         if: always()
         continue-on-error: true
         run: |
-          sh kern/tests/run-bpf.sh
-          echo "--- sudo bpfloadcheck（CAP_BPF 完整載入） ---"
-          sudo ./kern/build/bpfloadcheck
+          set +e
+          sh kern/tests/run-bpf.sh > /tmp/be.log 2>&1; rc1=$?
+          echo "--- sudo bpfloadcheck（CAP_BPF 完整載入） ---" | tee -a /tmp/be.log
+          sudo ./kern/build/bpfloadcheck >> /tmp/be.log 2>&1; rc2=$?
+          cat /tmp/be.log
+          if [ $rc2 -eq 0 ] && ! grep -Eq 'EPERM|Operation not permitted|權限不足' /tmp/be.log; then
+            echo "REAL-VERIFIED: eBPF load（sudo 完整載入）"
+          elif [ $rc1 -eq 0 ]; then echo "SKIP: eBPF load（EPERM 誠實回報，未實機載入）"
+          else echo "FAILED: eBPF load (rc=$rc1/$rc2)"; fi
+          [ $rc1 -eq 0 ]
 
       # FUSE 掛載：run-fuse.sh 最後前景掛載（-f）會阻塞，故背景執行、
       # 輪詢掛載點出現 hello.txt 後讀檔驗證，再 fusermount3 卸載。
@@ -155,8 +186,10 @@ jobs:
         if: always()
         continue-on-error: true
         run: |
-          ls -l /dev/fuse || true
+          ls -l /dev/fuse || echo "no /dev/fuse"
+          command -v fusermount3 fusermount || true
           sudo chmod 666 /dev/fuse || true
+          ls -l /dev/fuse || true
           mkdir -p /tmp/leanux-fuse-mnt
           sh kern/tests/run-fuse.sh > /tmp/fuse-check.log 2>&1 &
           FUSE_PID=$!
@@ -172,11 +205,13 @@ jobs:
             ls -la /tmp/leanux-fuse-mnt
             cat /tmp/leanux-fuse-mnt/hello.txt
             head -n 3 /tmp/leanux-fuse-mnt/uptime /tmp/leanux-fuse-mnt/meminfo
-            fusermount3 -u /tmp/leanux-fuse-mnt || sudo umount /tmp/leanux-fuse-mnt
+            fusermount3 -u /tmp/leanux-fuse-mnt || fusermount -u /tmp/leanux-fuse-mnt || sudo umount /tmp/leanux-fuse-mnt || true
+            echo "REAL-VERIFIED: FUSE mount"
           else
-            echo "FUSE 掛載未成功（見上方 log）"
+            echo "SKIP: FUSE mount 未成功（見上方 log，未實機驗證）"
+            mount | grep -i fuse || true
           fi
-          wait $FUSE_PID
+          wait $FUSE_PID; echo "fuse script rc=$?"
           [ $mounted -eq 1 ]
 
       # perf_event 探測：放寬 paranoid 後跑 PerfCheck（cycles/cache-miss 計數）
@@ -185,7 +220,13 @@ jobs:
         continue-on-error: true
         run: |
           sudo sysctl -w kernel.perf_event_paranoid=1 || true
-          sh kern/tests/run-perf.sh
+          set +e
+          sh kern/tests/run-perf.sh > /tmp/be.log 2>&1; rc=$?
+          cat /tmp/be.log
+          if [ $rc -ne 0 ]; then echo "FAILED: perf_event (rc=$rc)";
+          elif grep -Eq 'EPERM|Operation not permitted|不可用|SKIP' /tmp/be.log; then echo "SKIP: perf_event（環境受限）";
+          else echo "REAL-VERIFIED: perf_event"; fi
+          exit $rc
 
       # 容器 runtime：需 unprivileged user namespace，Ubuntu 24.04 預設
       # AppArmor 限制，先放寬再跑；仍失敗不擋 CI
@@ -194,13 +235,26 @@ jobs:
         continue-on-error: true
         run: |
           sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0 || true
-          sh ipc/tests/run-runtime.sh
+          set +e
+          sh ipc/tests/run-runtime.sh > /tmp/be.log 2>&1; rc=$?
+          cat /tmp/be.log
+          if [ $rc -ne 0 ]; then echo "FAILED: container runtime (rc=$rc)";
+          elif grep -Eq 'SKIP|EPERM|Operation not permitted' /tmp/be.log; then echo "SKIP: container runtime（環境受限）";
+          else echo "REAL-VERIFIED: container runtime"; fi
+          exit $rc
 
       # perf 含多 worker / splice 與 benchmark，耗時且受 runner 負載影響
       - name: perf check (best effort)
         if: always()
         continue-on-error: true
-        run: sh srv/tests/run-perf.sh
+        run: |
+          set +e
+          sh srv/tests/run-perf.sh > /tmp/be.log 2>&1; rc=$?
+          cat /tmp/be.log
+          if [ $rc -ne 0 ]; then echo "FAILED: perf check (rc=$rc)";
+          elif grep -Eq 'SKIP' /tmp/be.log; then echo "SKIP: perf check（環境受限，未實機驗證）";
+          else echo "REAL-VERIFIED: perf check"; fi
+          exit $rc
 
       - name: Upload executables
         if: always()
@@ -237,3 +291,27 @@ jobs:
           name: leanux-benchmark
           path: doc/benchmarks/ci.md
           if-no-files-found: error
+
+  build-arm64:
+    runs-on: ubuntu-24.04-arm
+    continue-on-error: true
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install system dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y build-essential libssl-dev curl python3 iproute2 libsqlite3-dev zlib1g-dev libfuse3-dev fuse3 strace dbus python3-h2 nghttp2-client openssl binutils
+      - name: Install elan / Lean 4.36.0
+        run: |
+          curl -sSf https://raw.githubusercontent.com/leanprover/elan/master/elan-init.sh | sh -s -- -y --default-toolchain none
+          echo "$HOME/.elan/bin" >> "$GITHUB_PATH"
+          "$HOME/.elan/bin/elan" toolchain install leanprover/lean4:v4.36.0
+      - name: lake build (arm64)
+        run: |
+          lake build && echo "REAL-VERIFIED: aarch64 lake build"
+      - name: Build executables (arm64)
+        run: lake build leanux lean-sh
+      - name: Smoke (arm64)
+        run: |
+          .lake/build/bin/leanux --help | head -n 5
+          sh mon/tests/run.sh

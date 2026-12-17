@@ -360,3 +360,10 @@ def main : IO Unit := Web.serve 8080 app
 - [ ] GitHub repo ccc-lean/leanux 建立（使用者帳號）+ push + CI 首跑
 - [ ] CI 實機驗證：io_uring run-uring.sh、eBPF 載入、FUSE 掛載、perf 計數（GitHub runner 無 VM seccomp 限制）
 - [ ] 驗證結果回寫 README/roadmap，未過項目誠實標示
+
+## v2.0 收尾（2026-12-18 使用者核准）
+- [ ] 修 CI 兩項（ipc/run-top）+ FUSE，CI 全綠後 v2.0 正式宣告
+- [ ] GitHub release + .deb 上架（使用者帳號發布）
+- [ ] 文件網站部署（GitHub Pages，DocSite 產生）
+- [ ] aarch64 CI（ubuntu-24.04-arm runner）+ musl 靜態二進位評估/實作
+- [ ] mon 時序接 dashboard + 告警排程迴圈
